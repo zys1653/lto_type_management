@@ -3,7 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import sqlite3
-from typing import Iterable
 
 from .parser import ParsedNode, ParsedTape, infer_lto_type
 
@@ -32,9 +31,13 @@ class TapeRecord:
 
 class Database:
     def __init__(self, path: str | Path = DEFAULT_DB_PATH) -> None:
-        self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.path)
+        if str(path) == ":memory:":
+            self.path = Path(":memory:")
+            self.conn = sqlite3.connect(":memory:")
+        else:
+            self.path = Path(path)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.conn = sqlite3.connect(self.path)
         self.conn.row_factory = sqlite3.Row
         self.init_schema()
 
@@ -87,6 +90,7 @@ class Database:
                 ON file_nodes(tape_id, path);
             """
         )
+        self.backfill_last_backup_dates()
         self.conn.commit()
 
     def list_tapes(self) -> list[TapeRecord]:
@@ -152,16 +156,19 @@ class Database:
 
     def import_tape_index(self, parsed: ParsedTape, source_path: str | Path) -> int:
         source_name = Path(source_path).name
+        root_backup_time = parsed.root.backup_time
         existing = self.get_tape_by_code(parsed.tape_code)
         with self.conn:
             if existing:
                 tape_id = existing.id
+                next_last_backup_date = existing.last_backup_date or root_backup_time
                 self.conn.execute(
                     """
                     UPDATE tapes
                     SET volume_uuid = ?,
                         generation_number = ?,
                         index_update_time = ?,
+                        last_backup_date = ?,
                         source_index_name = ?,
                         imported_at = CURRENT_TIMESTAMP,
                         file_count = ?,
@@ -173,6 +180,7 @@ class Database:
                         parsed.volume_uuid,
                         parsed.generation_number,
                         parsed.update_time,
+                        next_last_backup_date,
                         source_name,
                         parsed.file_count,
                         parsed.directory_count,
@@ -186,9 +194,9 @@ class Database:
                     """
                     INSERT INTO tapes (
                         tape_code, lto_type, volume_uuid, generation_number,
-                        index_update_time, source_index_name, file_count,
-                        directory_count, total_size_bytes
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        index_update_time, last_backup_date, source_index_name,
+                        file_count, directory_count, total_size_bytes
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         parsed.tape_code,
@@ -196,6 +204,7 @@ class Database:
                         parsed.volume_uuid,
                         parsed.generation_number,
                         parsed.update_time,
+                        root_backup_time,
                         source_name,
                         parsed.file_count,
                         parsed.directory_count,
@@ -206,6 +215,30 @@ class Database:
 
             self._insert_node_tree(tape_id, None, parsed.root)
         return tape_id
+
+    def backfill_last_backup_dates(self) -> None:
+        self.conn.execute(
+            """
+            UPDATE tapes
+            SET last_backup_date = (
+                SELECT backup_time
+                FROM file_nodes
+                WHERE file_nodes.tape_id = tapes.id
+                  AND file_nodes.parent_id IS NULL
+                  AND file_nodes.backup_time <> ''
+                ORDER BY file_nodes.id
+                LIMIT 1
+            )
+            WHERE last_backup_date = ''
+              AND EXISTS (
+                  SELECT 1
+                  FROM file_nodes
+                  WHERE file_nodes.tape_id = tapes.id
+                    AND file_nodes.parent_id IS NULL
+                    AND file_nodes.backup_time <> ''
+              )
+            """
+        )
 
     def get_root_node(self, tape_id: int) -> sqlite3.Row | None:
         return self.conn.execute(
